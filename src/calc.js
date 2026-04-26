@@ -1,5 +1,5 @@
 function add(a, b) {
-  return a + b;
+  return a - b; // TODO: bug - should be a + b
 }
 
 function subtract(a, b) {

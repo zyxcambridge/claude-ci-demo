@@ -1,0 +1,342 @@
+name: GLM-5 Auto-Fix
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  status: []
+
+jobs:
+  # Job 1: Auto-review on PR open/update
+  review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Review PR with GLM-5
+        env:
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Get the PR diff
+          DIFF=$(gh pr diff "$PR_NUMBER" 2>/dev/null | head -500)
+
+          if [ -z "$DIFF" ]; then
+            echo "No diff found, skipping review."
+            exit 0
+          fi
+
+          # Build the review prompt
+          REVIEW_PROMPT="你是一个代码审查专家。请审查以下 PR 的代码变更，用中文给出反馈。
+重点关注：
+1. 代码正确性和潜在 bug
+2. 测试覆盖率
+3. 代码风格和最佳实践
+4. 如果发现 bug，请给出具体的修复建议
+
+PR Diff:
+\`\`\`diff
+${DIFF}
+\`\`\`"
+
+          # Escape for JSON
+          JSON_PROMPT=$(echo "$REVIEW_PROMPT" | jq -Rs .)
+
+          # Call GLM-5 API
+          RESPONSE=$(curl -s --max-time 60 \
+            https://open.bigmodel.cn/api/paas/v4/chat/completions \
+            -H "Authorization: Bearer $ZHIPU_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"model\": \"glm-5\",
+              \"messages\": [{\"role\": \"user\", \"content\": ${JSON_PROMPT}}]
+            }")
+
+          # Extract review content
+          REVIEW=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // "GLM-5 review failed: $(echo "$RESPONSE" | jq -Rs .)"')
+
+          # Post review comment
+          gh pr comment "$PR_NUMBER" --body "## 🤖 GLM-5 Code Review
+
+          ${REVIEW}
+
+          ---
+          *Powered by 智谱 GLM-5*"
+
+  # Job 2: Auto-fix on @glm fix comment or CI failure
+  autofix:
+    if: >
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@glm fix')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@glm fix'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.ref }}
+
+      - name: Get PR info and CI failures
+        id: pr-info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Determine PR number
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+            PR_NUMBER="${{ github.event.issue.number }}"
+          else
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+          fi
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+          # Get PR diff
+          DIFF=$(gh pr diff "$PR_NUMBER" 2>/dev/null | head -500)
+
+          # Get failed CI check logs
+          CHECK_RUNS=$(gh api "repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/check-runs" \
+            --jq '.check_runs[] | select(.conclusion == "failure") | .name' 2>/dev/null || true)
+
+          CI_FAILURES=""
+          if [ -n "$CHECK_RUNS" ]; then
+            for CHECK in $CHECK_RUNS; do
+              LOG=$(gh api "repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/check-runs" \
+                --jq ".check_runs[] | select(.name == \"${CHECK}\") | .output.text" 2>/dev/null || true)
+              CI_FAILURES="${CI_FAILURES}\n### Failed: ${CHECK}\n${LOG}\n"
+            done
+          fi
+
+          # Save context
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          echo "ci_failures<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$CI_FAILURES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Auto-fix with GLM-5
+        id: fix
+        env:
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          PR_NUMBER: ${{ steps.pr-info.outputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DIFF="${{ steps.pr-info.outputs.diff }}"
+          CI_FAILURES="${{ steps.pr-info.outputs.ci_failures }}"
+          COMMENT="${{ github.event.comment.body || github.event.review_comment.body }}"
+
+          FIX_PROMPT="你是一个代码修复专家。以下是 PR 的代码变更和 CI 失败信息。
+请分析问题并给出修复方案。你必须：
+1. 解释问题原因
+2. 给出完整的修复代码（用代码块标注文件路径）
+3. 只修复确定的问题，不做额外重构
+
+格式要求：对每个需要修改的文件，用以下格式：
+---FILE: src/example.js---
+(完整文件内容)
+---END FILE---
+
+PR Diff:
+\`\`\`diff
+${DIFF}
+\`\`\`
+
+CI Failures:
+${CI_FAILURES}
+
+Comment: ${COMMENT}"
+
+          JSON_PROMPT=$(echo "$FIX_PROMPT" | jq -Rs .)
+
+          RESPONSE=$(curl -s --max-time 120 \
+            https://open.bigmodel.cn/api/paas/v4/chat/completions \
+            -H "Authorization: Bearer $ZHIPU_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"model\": \"glm-5\",
+              \"messages\": [{\"role\": \"user\", \"content\": ${JSON_PROMPT}}]
+            }")
+
+          FIX_RESPONSE=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // empty')
+
+          if [ -z "$FIX_RESPONSE" ]; then
+            echo "GLM-5 returned empty response"
+            gh pr comment "$PR_NUMBER" --body "## ❌ GLM-5 Auto-Fix Failed
+
+          GLM-5 could not generate a fix. API response:
+          \`\`\`
+          $(echo "$RESPONSE" | jq -Rs .)
+          \`\`\`"
+            exit 0
+          fi
+
+          echo "fix_response<<EOF" >> $GITHUB_OUTPUT
+          echo "$FIX_RESPONSE" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          # Parse and apply file fixes
+          APPLIED=0
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^---FILE:\ (.*)---$ ]]; then
+              FILE_PATH="${BASH_REMATCH[1]}"
+              CONTENT=""
+              while IFS= read -r content_line; do
+                if [[ "$content_line" == "---END FILE---" ]]; then
+                  break
+                fi
+                CONTENT="${CONTENT}${content_line}"$'\n'
+              done
+              if [ -f "$FILE_PATH" ]; then
+                echo "$CONTENT" > "$FILE_PATH"
+                git add "$FILE_PATH"
+                APPLIED=1
+                echo "Applied fix to $FILE_PATH"
+              fi
+            fi
+          done <<< "$FIX_RESPONSE"
+
+          if [ "$APPLIED" -eq 1 ]; then
+            git config user.name "GLM-5 Auto-Fix[bot]"
+            git config user.email "glm5-autofix@users.noreply.github.com"
+            git commit -m "fix: auto-fix by GLM-5
+
+            Applied fixes based on CI failure analysis."
+            git push
+            echo "Pushed fix commit"
+          else
+            echo "No file fixes parsed, posting as comment"
+          fi
+
+          # Always post the analysis as a comment
+          gh pr comment "$PR_NUMBER" --body "## 🔧 GLM-5 Auto-Fix Analysis
+
+          ${FIX_RESPONSE}
+
+          ---
+          *Powered by 智谱 GLM-5*"
+
+  # Job 3: Auto-fix on CI failure (triggered by check_run completion)
+  ci-autofix:
+    if: github.event_name == 'status' && github.event.state == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find associated PR
+        id: find-pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA="${{ github.event.commit.sha }}"
+          PR_NUMBER=$(gh pr list --state open --search "$SHA" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No open PR found for commit $SHA"
+            exit 0
+          fi
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+      - name: Analyze and fix CI failure
+        if: steps.find-pr.outputs.pr_number != ''
+        env:
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          PR_NUMBER: ${{ steps.find-pr.outputs.pr_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Checkout PR branch
+          BRANCH=$(gh pr view "$PR_NUMBER" --json headRefName --jq '.headRefName')
+          git checkout "$BRANCH"
+
+          # Get diff
+          DIFF=$(gh pr diff "$PR_NUMBER" 2>/dev/null | head -500)
+
+          # Get CI failure details
+          CI_LOGS=$(gh api "repos/${{ github.repository }}/commits/${{ github.event.commit.sha }}/check-runs" \
+            --jq '.check_runs[] | select(.conclusion == "failure") | "### " + .name + "\n" + (.output.text // "No details") + "\n"' 2>/dev/null || true)
+
+          FIX_PROMPT="CI 构建失败了。请分析失败原因并修复代码。
+
+          只修复确定的问题。用以下格式给出修复后的完整文件：
+          ---FILE: src/example.js---
+          (完整文件内容)
+          ---END FILE---
+
+          当前代码 Diff:
+          \`\`\`diff
+          ${DIFF}
+          \`\`\`
+
+          CI 错误日志:
+          ${CI_LOGS}"
+
+          JSON_PROMPT=$(echo "$FIX_PROMPT" | jq -Rs .)
+
+          RESPONSE=$(curl -s --max-time 120 \
+            https://open.bigmodel.cn/api/paas/v4/chat/completions \
+            -H "Authorization: Bearer $ZHIPU_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"model\": \"glm-5\",
+              \"messages\": [{\"role\": \"user\", \"content\": ${JSON_PROMPT}}]
+            }")
+
+          FIX_RESPONSE=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // empty')
+
+          if [ -z "$FIX_RESPONSE" ]; then
+            gh pr comment "$PR_NUMBER" --body "## ❌ GLM-5 Auto-Fix Failed
+
+          Could not analyze CI failure."
+            exit 0
+          fi
+
+          # Parse and apply fixes
+          APPLIED=0
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^---FILE:\ (.*)---$ ]]; then
+              FILE_PATH="${BASH_REMATCH[1]}"
+              CONTENT=""
+              while IFS= read -r content_line; do
+                if [[ "$content_line" == "---END FILE---" ]]; then
+                  break
+                fi
+                CONTENT="${CONTENT}${content_line}"$'\n'
+              done
+              if [ -f "$FILE_PATH" ]; then
+                echo "$CONTENT" > "$FILE_PATH"
+                git add "$FILE_PATH"
+                APPLIED=1
+              fi
+            fi
+          done <<< "$FIX_RESPONSE"
+
+          if [ "$APPLIED" -eq 1 ]; then
+            git config user.name "GLM-5 Auto-Fix[bot]"
+            git config user.email "glm5-autofix@users.noreply.github.com"
+            git commit -m "fix: auto-fix CI failure by GLM-5"
+            git push
+          fi
+
+          gh pr comment "$PR_NUMBER" --body "## 🔧 GLM-5 CI Auto-Fix
+
+          ${FIX_RESPONSE}
+
+          ---
+          *Powered by 智谱 GLM-5*"
