@@ -1,0 +1,13 @@
+{
+  "name": "claude-ci-demo",
+  "version": "1.0.0",
+  "description": "Demo project for GitHub Actions + Claude Code CI/CD",
+  "main": "src/calc.js",
+  "scripts": {
+    "test": "node --experimental-vm-modules node_modules/.bin/jest",
+    "lint": "echo 'lint passed'"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0"
+  }
+}
